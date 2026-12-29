@@ -78,6 +78,41 @@ func TestExecTimeoutKillsProcess(t *testing.T) {
 	}
 }
 
+// A child that inherited stdout must not keep the worker slot after a timeout.
+func TestExecTimeoutWithSurvivingChild(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := Exec{}.Run(ctx, execJob(t, writeScript(t, "sleep 9\necho '{}'")))
+	if err == nil || !Retryable(err) {
+		t.Fatalf("want retryable timeout error, got %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Run returned %v after a 1s timeout", d)
+	}
+}
+
+// A case that exits 0 with its result printed succeeds even if it leaves a
+// background process holding stdout.
+func TestExecResultWithBackgroundChild(t *testing.T) {
+	start := time.Now()
+	res, err := Exec{}.Run(context.Background(), execJob(t, writeScript(t, "sleep 6 &\necho '{\"score\":1}'")))
+	if err != nil || string(res.Raw) != `{"score":1}` {
+		t.Fatalf("got %s, %v", res.Raw, err)
+	}
+	if d := time.Since(start); d > 4*time.Second {
+		t.Fatalf("Run took %v", d)
+	}
+}
+
+func TestExecAllowlistRejectsTraversal(t *testing.T) {
+	cfg, _ := json.Marshal(ExecConfig{Command: []string{"/opt/evals/../../bin/echo", "{}"}})
+	_, err := Exec{AllowedPrefixes: []string{"/opt/evals/"}}.Run(context.Background(), Job{Config: cfg, Payload: json.RawMessage(`{}`)})
+	if err == nil || !strings.Contains(err.Error(), "allowlist") {
+		t.Fatalf("want allowlist error, got %v", err)
+	}
+}
+
 func TestExecAllowlist(t *testing.T) {
 	_, err := Exec{AllowedPrefixes: []string{"/opt/evals/"}}.Run(context.Background(), execJob(t, writeScript(t, `echo '{}'`)))
 	if err == nil || Retryable(err) || !strings.Contains(err.Error(), "allowlist") {
