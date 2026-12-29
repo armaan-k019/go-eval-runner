@@ -154,7 +154,7 @@ docker compose -f deploy/docker-compose.yml run --rm -T evalctl gen-mock -n 1000
 docker compose -f deploy/docker-compose.yml run --rm -T evalctl submit -suite demo -type mock -wait < cases.jsonl
 ```
 
-This starts Postgres, the coordinator, the workers, and Prometheus on [localhost:9099](http://localhost:9099), which discovers every worker replica through Compose DNS. Workers run `exec` jobs inside their own container, so for a Python eval build a worker image that also contains the eval's environment (for example, `FROM` the eval's image and copy in `/usr/local/bin/worker`). Workers accept `-exec-allow` to restrict which commands they will run.
+This starts Postgres, the coordinator, the workers, and Prometheus on [localhost:9099](http://localhost:9099), which discovers every worker replica through Compose DNS. Workers run `exec` jobs inside their own container, so for a Python eval build a worker image that also contains the eval's environment (for example, `FROM` the eval's image and copy in `/usr/local/bin/worker`). Workers accept `-exec-allow` to restrict which commands they will run; it checks only the executable path, so allowing `python` allows any Python script.
 
 ### Metrics
 
@@ -165,7 +165,8 @@ Coordinator: `evalrunner_jobs_submitted_total`, `evalrunner_cache_hits_total{sou
 ```bash
 go test ./...                                                     # unit tests
 EVALRUNNER_TEST_DSN=postgres://eval:eval@localhost:5432/evaltest?sslmode=disable \
-  go test -race ./...                                             # plus end-to-end against Postgres
+EVALRUNNER_TEST_REDIS=localhost:6379 \
+  go test -race ./...                                             # plus end-to-end against Postgres and the Redis cache
 ```
 
 The end-to-end tests run a real coordinator and workers in-process against Postgres and cover retries and permanent failures, cache hits across runs (including reordered config keys), in-flight dedup (30 jobs over 3 payloads make exactly 3 calls), exactly-once leasing under 4 x 16 concurrency, lease expiry with stale-report fencing, recovery from a crashed worker, and mixed-outcome batch reports. The `exec` executor tests cover the stdin and stdout contract, error classification, timeout kill, and the command allowlist.
@@ -190,9 +191,9 @@ internal/executor/     Executor interface, mock and exec executors
 internal/cachekey/     canonical JSON and cache keys
 internal/metrics/      Prometheus collectors
 internal/e2e/          end-to-end tests against Postgres
-cmd/                   coordinator, worker, evalctl, evalbench
+internal/rpc/          shared gRPC client settings
 internal/api/          REST + WebSocket handlers, Redis stats cache
-cmd/                   also apiserver (HTTP) and apiload (HTTP/WebSocket load generator)
+cmd/                   coordinator, worker, evalctl, evalbench, apiserver (HTTP), apiload (HTTP/WebSocket load generator)
 web/                   Next.js dashboard
 deploy/                Docker Compose, Prometheus config, Kubernetes manifests and smoke test
 bench/                 suite script, run records, generated RESULTS.md
