@@ -69,6 +69,11 @@ func (c *RedisStats) RunStats(ctx context.Context, runID string) (store.RunStats
 	}
 	if won {
 		defer c.RDB.Del(context.WithoutCancel(ctx), lockKey(runID))
+		// The previous holder may have finished between the read above and
+		// winning the lock; use its result instead of computing again.
+		if e, ok := c.get(ctx, runID); ok && time.Now().UnixMilli() < e.FreshUntil {
+			return e.Stats, nil
+		}
 		return c.compute(ctx, runID)
 	}
 	if ok {

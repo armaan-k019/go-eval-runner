@@ -212,7 +212,7 @@ func TestRedisCacheNoStampede(t *testing.T) {
 	ctx := context.Background()
 	rdb.Del(ctx, statsKey("run-1"), lockKey("run-1"))
 	src := &slowStore{fakeStore: fakeStore{doneAfter: 1 << 30}, delay: 50 * time.Millisecond}
-	c := &RedisStats{Src: src, RDB: rdb, TTL: 20 * time.Millisecond, DoneTTL: time.Hour}
+	c := &RedisStats{Src: src, RDB: rdb, TTL: 300 * time.Millisecond, DoneTTL: time.Hour}
 
 	for round := 0; round < 2; round++ { // round 0: cold miss, round 1: stale entry
 		before := src.n.Load()
@@ -230,6 +230,49 @@ func TestRedisCacheNoStampede(t *testing.T) {
 		if got := src.n.Load() - before; got != 1 {
 			t.Fatalf("round %d: 200 concurrent readers caused %d recomputes, want 1", round, got)
 		}
-		time.Sleep(30 * time.Millisecond) // let the entry go stale
+		time.Sleep(350 * time.Millisecond) // let the entry go stale
+	}
+}
+
+// beforeSetNX runs fn once, just before the client's first lock attempt.
+type beforeSetNX struct {
+	once sync.Once
+	fn   func()
+}
+
+func (h *beforeSetNX) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *beforeSetNX) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *beforeSetNX) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); args[0] == "set" && args[1] == lockKey("run-1") {
+			h.once.Do(h.fn)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// A reader that misses, then wins the lock only after another replica has
+// computed and released it, uses that result.
+func TestRedisCacheRechecksAfterLock(t *testing.T) {
+	addr := os.Getenv("EVALRUNNER_TEST_REDIS")
+	if addr == "" {
+		t.Skip("EVALRUNNER_TEST_REDIS not set")
+	}
+	ctx := context.Background()
+	rdbA, rdbB := redis.NewClient(&redis.Options{Addr: addr}), redis.NewClient(&redis.Options{Addr: addr})
+	defer rdbA.Close()
+	defer rdbB.Close()
+	rdbA.Del(ctx, statsKey("run-1"), lockKey("run-1"))
+	src := &slowStore{fakeStore: fakeStore{doneAfter: 1 << 30}}
+	a := &RedisStats{Src: src, RDB: rdbA, TTL: time.Minute, DoneTTL: time.Hour}
+	b := &RedisStats{Src: src, RDB: rdbB, TTL: time.Minute, DoneTTL: time.Hour}
+	rdbB.AddHook(&beforeSetNX{fn: func() { a.RunStats(ctx, "run-1") }})
+	if _, err := b.RunStats(ctx, "run-1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := src.n.Load(); n != 1 {
+		t.Fatalf("%d Postgres computations, want 1", n)
 	}
 }
