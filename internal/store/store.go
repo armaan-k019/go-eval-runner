@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"sort"
 	"time"
@@ -43,6 +44,23 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 		return nil, err
 	}
 	return &Store{pool: pool}, nil
+}
+
+// OpenWait is Open for process startup: it retries once a second for up to 30
+// tries while Postgres comes up, and stops early if ctx is cancelled.
+func OpenWait(ctx context.Context, dsn string, maxConns int32, log *slog.Logger) (*Store, error) {
+	for try := 1; ; try++ {
+		st, err := Open(ctx, dsn, maxConns)
+		if err == nil || try == 30 {
+			return st, err
+		}
+		log.Warn("postgres not ready", "err", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func (s *Store) Close() { s.pool.Close() }
@@ -162,9 +180,7 @@ func (s *Store) CreateRun(ctx context.Context, spec RunSpec, cases []CaseIn) (Su
 			return out, fmt.Errorf("case %q: %w", c.CaseID, err)
 		}
 		payloads[i] = p
-		if keys[i], err = cachekey.Key(spec.JobType, config, p); err != nil {
-			return out, err
-		}
+		keys[i] = cachekey.KeyCanonical(spec.JobType, config, p)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -380,10 +396,10 @@ func resultSummary(result []byte) (*float64, *bool) {
 }
 
 // Backoff is exponential with equal jitter: half the window fixed, half random.
-func Backoff(attempt int, base, max time.Duration) time.Duration {
-	d := base << (attempt - 1)
-	if d <= 0 || d > max {
-		d = max
+func Backoff(attempt int, base, limit time.Duration) time.Duration {
+	d := base << (max(attempt, 1) - 1)
+	if d <= 0 || d > limit {
+		d = limit
 	}
 	return d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
 }
@@ -405,55 +421,28 @@ func (s *Store) Reap(ctx context.Context) (ReapResult, error) {
 	}
 	defer tx.Rollback(ctx)
 
-	rows, err := tx.Query(ctx, `
+	err = tx.QueryRow(ctx, `
 		WITH exp AS (
 			SELECT id, leased_by, leased_at, attempts, run_id FROM jobs
 			WHERE status='leased' AND lease_expires_at < clock_timestamp()
 			FOR UPDATE SKIP LOCKED
+		), upd AS (
+			UPDATE jobs j SET
+				status      = CASE WHEN j.attempts < j.max_attempts THEN 'queued' ELSE 'failed' END,
+				next_run_at = clock_timestamp(),
+				finished_at = CASE WHEN j.attempts < j.max_attempts THEN NULL ELSE clock_timestamp() END,
+				error = 'lease expired: worker lost or too slow',
+				leased_by = NULL, lease_expires_at = NULL
+			FROM exp WHERE j.id = exp.id
+			RETURNING j.id, exp.attempts, exp.run_id, exp.leased_by, exp.leased_at, j.status
+		), att AS (
+			INSERT INTO attempts (job_id, attempt, run_id, worker_id, leased_at, outcome, error)
+			SELECT id, attempts, run_id, leased_by, leased_at, 'lease_expired', 'lease expired' FROM upd
+			ON CONFLICT DO NOTHING
 		)
-		UPDATE jobs j SET
-			status      = CASE WHEN j.attempts < j.max_attempts THEN 'queued' ELSE 'failed' END,
-			next_run_at = clock_timestamp(),
-			finished_at = CASE WHEN j.attempts < j.max_attempts THEN NULL ELSE clock_timestamp() END,
-			error = 'lease expired: worker lost or too slow',
-			leased_by = NULL, lease_expires_at = NULL
-		FROM exp WHERE j.id = exp.id
-		RETURNING j.id, exp.attempts, exp.run_id, exp.leased_by, exp.leased_at, j.status`)
+		SELECT count(*), count(*) FILTER (WHERE status='failed') FROM upd`).Scan(&out.Expired, &out.Failed)
 	if err != nil {
 		return out, err
-	}
-	type exp struct {
-		id       int64
-		attempt  int
-		runID    string
-		worker   string
-		leasedAt time.Time
-		status   string
-	}
-	var expired []exp
-	for rows.Next() {
-		var e exp
-		if err := rows.Scan(&e.id, &e.attempt, &e.runID, &e.worker, &e.leasedAt, &e.status); err != nil {
-			rows.Close()
-			return out, err
-		}
-		expired = append(expired, e)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return out, err
-	}
-	for _, e := range expired {
-		out.Expired++
-		if e.status == "failed" {
-			out.Failed++
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO attempts (job_id, attempt, run_id, worker_id, leased_at, outcome, error)
-			VALUES ($1,$2,$3,$4,$5,'lease_expired','lease expired') ON CONFLICT DO NOTHING`,
-			e.id, e.attempt, e.runID, e.worker, e.leasedAt); err != nil {
-			return out, err
-		}
 	}
 
 	// Waiters whose key landed in the cache (their leader committed while

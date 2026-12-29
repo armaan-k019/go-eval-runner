@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,12 +17,11 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	pb "github.com/armaan-k019/go-eval-runner/gen/evalrunnerv1"
 	"github.com/armaan-k019/go-eval-runner/internal/api"
 	"github.com/armaan-k019/go-eval-runner/internal/metrics"
+	"github.com/armaan-k019/go-eval-runner/internal/rpc"
 	"github.com/armaan-k019/go-eval-runner/internal/store"
 )
 
@@ -41,23 +41,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var st *store.Store
-	var err error
-	for i := 0; i < 30; i++ {
-		if st, err = store.Open(ctx, *dsn, int32(*dbConns)); err == nil {
-			break
-		}
-		log.Warn("postgres not ready", "err", err)
-		time.Sleep(time.Second)
-	}
+	st, err := store.OpenWait(ctx, *dsn, int32(*dbConns), log)
 	if err != nil {
 		log.Error("open store", "err", err)
 		os.Exit(1)
 	}
 	defer st.Close()
 
-	conn, err := grpc.NewClient(*coordAddr, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(256<<20)))
+	conn, err := rpc.Dial(*coordAddr)
 	if err != nil {
 		log.Error("dial coordinator", "err", err)
 		os.Exit(1)
@@ -81,17 +72,35 @@ func main() {
 		AllowOrigins: strings.Split(*origins, ","),
 	}, m, log)
 	srv := &http.Server{Addr: *addr, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	lis, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Error("listen", "err", err)
+		os.Exit(1)
+	}
+	log.Info("apiserver listening", "addr", *addr, "redis", *redisAddr != "", "coordinator", *coordAddr)
+	if err := serve(ctx, srv, lis); err != nil {
+		log.Error("serve", "err", err)
+		os.Exit(1)
+	}
+}
+
+// serve runs srv until ctx is cancelled, then waits up to 5 s for requests in
+// flight. Serve returns as soon as Shutdown starts, so returning on that alone
+// would cut those requests off.
+func serve(ctx context.Context, srv *http.Server, lis net.Listener) error {
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(sctx)
 	}()
-	log.Info("apiserver listening", "addr", *addr, "redis", *redisAddr != "", "coordinator", *coordAddr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Error("serve", "err", err)
-		os.Exit(1)
+	if err := srv.Serve(lis); !errors.Is(err, http.ErrServerClosed) {
+		return err
 	}
+	<-drained
+	return nil
 }
 
 func envOr(k, def string) string {

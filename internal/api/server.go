@@ -159,9 +159,11 @@ func (s *Server) lookup(ctx context.Context, id string) (store.RunStats, int, er
 	if errors.Is(err, pgx.ErrNoRows) {
 		return st, http.StatusNotFound, errors.New("run not found")
 	}
-	if err != nil {
-		// Malformed UUIDs fail in Postgres; treat them as not found too.
+	if store.IsNotFound(err) { // a malformed id
 		return st, http.StatusNotFound, err
+	}
+	if err != nil {
+		return st, http.StatusInternalServerError, err
 	}
 	return st, http.StatusOK, nil
 }

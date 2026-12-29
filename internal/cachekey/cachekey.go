@@ -41,12 +41,18 @@ func Key(jobType string, config, payload []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("payload: %w", err)
 	}
+	return KeyCanonical(jobType, c, p), nil
+}
+
+// KeyCanonical is Key for documents that already went through Canonical, so
+// a suite's shared config is not parsed again for every case.
+func KeyCanonical(jobType string, config, payload []byte) string {
 	h := sha256.New()
 	h.Write([]byte("evalrunner/v1\x00"))
 	h.Write([]byte(jobType))
 	h.Write([]byte{0})
-	h.Write(c)
+	h.Write(config)
 	h.Write([]byte{0})
-	h.Write(p)
-	return hex.EncodeToString(h.Sum(nil)), nil
+	h.Write(payload)
+	return hex.EncodeToString(h.Sum(nil))
 }

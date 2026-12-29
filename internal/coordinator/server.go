@@ -110,7 +110,11 @@ func (s *Server) SubmitRun(ctx context.Context, req *pb.SubmitRunRequest) (*pb.S
 func (s *Server) GetRun(ctx context.Context, req *pb.GetRunRequest) (*pb.RunStatus, error) {
 	st, err := s.st.RunStats(ctx, req.RunId)
 	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "run %s: %v", req.RunId, err)
+		code := codes.Internal
+		if store.IsNotFound(err) {
+			code = codes.NotFound
+		}
+		return nil, status.Errorf(code, "run %s: %v", req.RunId, err)
 	}
 	return ToProto(st), nil
 }

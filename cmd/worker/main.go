@@ -12,12 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-
 	pb "github.com/armaan-k019/go-eval-runner/gen/evalrunnerv1"
 	"github.com/armaan-k019/go-eval-runner/internal/executor"
 	"github.com/armaan-k019/go-eval-runner/internal/metrics"
+	"github.com/armaan-k019/go-eval-runner/internal/rpc"
 	"github.com/armaan-k019/go-eval-runner/internal/worker"
 )
 
@@ -36,7 +34,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := grpc.NewClient(*coord, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := rpc.Dial(*coord)
 	if err != nil {
 		log.Error("dial", "err", err)
 		os.Exit(1)

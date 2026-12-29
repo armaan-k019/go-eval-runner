@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"time"
 )
 
 // ExecConfig is the run config for the "exec" job type.
@@ -61,7 +63,9 @@ func (e Exec) Run(ctx context.Context, job Job) (Result, error) {
 	if len(e.AllowedPrefixes) > 0 {
 		ok := false
 		for _, p := range e.AllowedPrefixes {
-			if strings.HasPrefix(cfg.Command[0], p) {
+			// "..": /opt/evals/../../bin/sh must not pass for /opt/evals/.
+			rest, found := strings.CutPrefix(cfg.Command[0], p)
+			if found && !slices.Contains(strings.Split(rest, "/"), "..") {
 				ok = true
 			}
 		}
@@ -78,11 +82,16 @@ func (e Exec) Run(ctx context.Context, job Job) (Result, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	// The timeout kills only the process itself. A child it started can still
+	// hold stdout open, so stop waiting for the pipes shortly after.
+	cmd.WaitDelay = 2 * time.Second
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
 		return Result{}, fmt.Errorf("exec: %w", ctx.Err())
 	}
-	if runErr != nil {
+	// ErrWaitDelay means the case exited 0 but a background child kept stdout
+	// open; the result was printed before the exit, so use it.
+	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
 		msg := fmt.Sprintf("exec: %v: %s", runErr, tail(stderr.String(), 500))
 		var ee *exec.ExitError
 		if errors.As(runErr, &ee) && ee.ExitCode() == ExitPermanent {

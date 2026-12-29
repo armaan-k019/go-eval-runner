@@ -5,6 +5,14 @@ import { useEffect, useState } from "react";
 import { fmt, listRuns, publicApiUrl, type RunSummary } from "@/lib/api";
 import { ProgressBar } from "./progress-bar";
 
+// A time in the viewer's zone. The server has a different zone and locale, so
+// it renders nothing here; formatting there would fail React's hydration.
+function LocalTime({ iso }: { iso: string }) {
+  const [text, setText] = useState("");
+  useEffect(() => setText(new Date(iso).toLocaleTimeString()), [iso]);
+  return text;
+}
+
 // Run list, server-rendered on first load, then refreshed from the REST API.
 export function RunTable({ initial }: { initial: RunSummary[] }) {
   const [runs, setRuns] = useState(initial);
@@ -53,7 +61,9 @@ export function RunTable({ initial }: { initial: RunSummary[] }) {
                 <Link href={`/runs/${r.run_id}`}>{r.suite || r.run_id.slice(0, 8)}</Link>
               </td>
               <td className="mono">{r.job_type}</td>
-              <td>{new Date(r.created_at).toLocaleTimeString()}</td>
+              <td>
+                <LocalTime iso={r.created_at} />
+              </td>
               <td>
                 <ProgressBar total={r.total} succeeded={r.succeeded} cached={r.cached} failed={r.failed} />
               </td>

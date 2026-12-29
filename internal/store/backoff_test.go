@@ -20,3 +20,13 @@ func TestBackoffBounds(t *testing.T) {
 		}
 	}
 }
+
+// Attempt numbers arrive over gRPC, so zero and negative values must not panic
+// (a negative shift count would take the coordinator down).
+func TestBackoffToleratesBadAttempt(t *testing.T) {
+	for _, attempt := range []int{0, -3} {
+		if d := Backoff(attempt, 100*time.Millisecond, time.Second); d < 50*time.Millisecond || d > 100*time.Millisecond {
+			t.Errorf("attempt %d: %v", attempt, d)
+		}
+	}
+}

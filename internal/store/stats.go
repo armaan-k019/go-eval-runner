@@ -2,7 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // RunStats is everything the report and benchmark harness need about a run,
@@ -35,6 +39,13 @@ type RunStats struct {
 }
 
 func (r RunStats) Done() bool { return r.Queued+r.Leased+r.Waiting == 0 }
+
+// IsNotFound reports whether a RunStats error means there is no such run,
+// including an id that is not a UUID, rather than a database failure.
+func IsNotFound(err error) bool {
+	var pg *pgconn.PgError
+	return errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pg) && pg.Code == "22P02" // invalid_text_representation
+}
 
 func (s *Store) RunStats(ctx context.Context, runID string) (RunStats, error) {
 	st := RunStats{RunID: runID}
@@ -134,7 +145,7 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunSummary, error) {
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id::text, r.suite, r.job_type, r.created_at,
-		       count(j.id),
+		       count(j.run_id),
 		       count(*) FILTER (WHERE j.status IN ('queued','leased','waiting')),
 		       count(*) FILTER (WHERE j.status='succeeded'),
 		       count(*) FILTER (WHERE j.status='cached'),
