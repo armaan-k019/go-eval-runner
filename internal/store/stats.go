@@ -145,7 +145,7 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]RunSummary, error) {
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id::text, r.suite, r.job_type, r.created_at,
-		       count(j.id),
+		       count(j.run_id),
 		       count(*) FILTER (WHERE j.status IN ('queued','leased','waiting')),
 		       count(*) FILTER (WHERE j.status='succeeded'),
 		       count(*) FILTER (WHERE j.status='cached'),

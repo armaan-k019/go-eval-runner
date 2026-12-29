@@ -16,7 +16,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	pb "github.com/armaan-k019/go-eval-runner/gen/evalrunnerv1"
@@ -361,6 +363,55 @@ func TestReportBatchMixedOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stats.Succeeded != 1 || stats.Cached != 1 || stats.Failed != 1 || stats.Queued != 1 || stats.Leased != 1 {
+		t.Fatalf("stats: %+v", stats)
+	}
+}
+
+// Unknown and malformed run ids are NotFound; any other failure is not.
+func TestGetRunErrorCodes(t *testing.T) {
+	st := openStore(t)
+	c := startCluster(t, st, 1, 1, testConfig())
+	for _, id := range []string{"00000000-0000-0000-0000-000000000000", "not-a-uuid"} {
+		_, err := c.client.GetRun(context.Background(), &pb.GetRunRequest{RunId: id})
+		if status.Code(err) != codes.NotFound {
+			t.Errorf("run %q: got %v, want NotFound", id, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := st.RunStats(ctx, "00000000-0000-0000-0000-000000000000"); err == nil || store.IsNotFound(err) {
+		t.Errorf("cancelled query: %v must not count as not found", err)
+	}
+}
+
+// A reaped lease is requeued while attempts remain, fails when they are used
+// up, and leaves one lease_expired attempt row either way.
+func TestReapRequeuesThenFails(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	sub, err := st.CreateRun(ctx, store.RunSpec{Suite: "reap", JobType: "mock", Config: []byte(`{}`), MaxAttempts: 2, TimeoutMS: 1000},
+		[]store.CaseIn{{CaseID: "a", Payload: []byte(`{"r":1}`)}, {CaseID: "b", Payload: []byte(`{"r":2}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if jobs, err := st.Lease(ctx, "w", 2, nil, time.Millisecond); err != nil || len(jobs) != 2 {
+			t.Fatalf("lease %d: %v %v", attempt, jobs, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		want := store.ReapResult{Expired: 2}
+		if attempt == 2 {
+			want.Failed = 2
+		}
+		if got, err := st.Reap(ctx); err != nil || got != want {
+			t.Fatalf("reap %d: got %+v %v, want %+v", attempt, got, err, want)
+		}
+	}
+	stats, err := st.RunStats(ctx, sub.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Failed != 2 || stats.LeaseExpirations != 4 || stats.ExecutorCalls != 4 {
 		t.Fatalf("stats: %+v", stats)
 	}
 }
