@@ -9,13 +9,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"google.golang.org/grpc"
 
 	pb "github.com/armaan-k019/go-eval-runner/gen/evalrunnerv1"
 	"github.com/armaan-k019/go-eval-runner/internal/coordinator"
 	"github.com/armaan-k019/go-eval-runner/internal/metrics"
+	"github.com/armaan-k019/go-eval-runner/internal/rpc"
 	"github.com/armaan-k019/go-eval-runner/internal/store"
 )
 
@@ -35,15 +35,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var st *store.Store
-	var err error
-	for i := 0; i < 30; i++ { // wait for Postgres in docker compose
-		if st, err = store.Open(ctx, *dsn, int32(*maxConns)); err == nil {
-			break
-		}
-		log.Warn("postgres not ready", "err", err)
-		time.Sleep(time.Second)
-	}
+	st, err := store.OpenWait(ctx, *dsn, int32(*maxConns), log)
 	if err != nil {
 		log.Error("open store", "err", err)
 		os.Exit(1)
@@ -67,7 +59,7 @@ func main() {
 		log.Error("listen", "err", err)
 		os.Exit(1)
 	}
-	g := grpc.NewServer(grpc.MaxRecvMsgSize(256 << 20)) // large suites arrive in one SubmitRun
+	g := grpc.NewServer(grpc.MaxRecvMsgSize(rpc.MaxMessageBytes))
 	pb.RegisterCoordinatorServer(g, srv)
 	go func() {
 		<-ctx.Done()

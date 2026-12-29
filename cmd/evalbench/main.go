@@ -24,10 +24,8 @@ import (
 	"syscall"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-
 	pb "github.com/armaan-k019/go-eval-runner/gen/evalrunnerv1"
+	"github.com/armaan-k019/go-eval-runner/internal/rpc"
 	"github.com/armaan-k019/go-eval-runner/internal/store"
 )
 
@@ -125,8 +123,7 @@ func main() {
 
 	coord := start(filepath.Join(*bin, "coordinator"), "-addr", "127.0.0.1:17070", "-metrics-addr", "127.0.0.1:19090", "-dsn", *dsn, "-lease", lease.String())
 	defer stop(coord)
-	conn, err := grpc.NewClient("127.0.0.1:17070", grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(256<<20)))
+	conn, err := rpc.Dial("127.0.0.1:17070")
 	if err != nil {
 		fail(err)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -91,6 +92,24 @@ func TestGetAndList(t *testing.T) {
 	json.NewDecoder(res.Body).Decode(&l)
 	if len(l.Runs) != 1 {
 		t.Fatalf("list: %+v", l)
+	}
+}
+
+type brokenStore struct{ fakeStore }
+
+func (*brokenStore) RunStats(context.Context, string) (store.RunStats, error) {
+	return store.RunStats{}, errors.New("connection refused")
+}
+
+// A database outage is a server error, not a missing run.
+func TestStatsFailureIsNot404(t *testing.T) {
+	ts, _ := newTestServer(t, &brokenStore{}, nil, &fakeCoord{})
+	res, err := http.Get(ts.URL + "/api/runs/run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("got %d, want 500", res.StatusCode)
 	}
 }
 

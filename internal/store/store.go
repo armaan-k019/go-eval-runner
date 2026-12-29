@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"sort"
 	"time"
@@ -43,6 +44,23 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 		return nil, err
 	}
 	return &Store{pool: pool}, nil
+}
+
+// OpenWait is Open for process startup: it retries once a second for up to 30
+// tries while Postgres comes up, and stops early if ctx is cancelled.
+func OpenWait(ctx context.Context, dsn string, maxConns int32, log *slog.Logger) (*Store, error) {
+	for try := 1; ; try++ {
+		st, err := Open(ctx, dsn, maxConns)
+		if err == nil || try == 30 {
+			return st, err
+		}
+		log.Warn("postgres not ready", "err", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func (s *Store) Close() { s.pool.Close() }
@@ -380,10 +398,10 @@ func resultSummary(result []byte) (*float64, *bool) {
 }
 
 // Backoff is exponential with equal jitter: half the window fixed, half random.
-func Backoff(attempt int, base, max time.Duration) time.Duration {
-	d := base << (attempt - 1)
-	if d <= 0 || d > max {
-		d = max
+func Backoff(attempt int, base, limit time.Duration) time.Duration {
+	d := base << (max(attempt, 1) - 1)
+	if d <= 0 || d > limit {
+		d = limit
 	}
 	return d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
 }

@@ -15,11 +15,10 @@ import (
 	"os"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	pb "github.com/armaan-k019/go-eval-runner/gen/evalrunnerv1"
+	"github.com/armaan-k019/go-eval-runner/internal/rpc"
 )
 
 func usage() {
@@ -49,8 +48,7 @@ func main() {
 }
 
 func dial(addr string) pb.CoordinatorClient {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(256<<20)))
+	conn, err := rpc.Dial(addr)
 	if err != nil {
 		fail(err)
 	}

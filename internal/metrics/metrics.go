@@ -3,6 +3,8 @@
 package metrics
 
 import (
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/pprof"
 
@@ -79,6 +81,10 @@ func Serve(addr string, reg *prometheus.Registry) *http.Server {
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	srv := &http.Server{Addr: addr, Handler: mux}
-	go srv.ListenAndServe()
+	go func() {
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("metrics server", "addr", addr, "err", err)
+		}
+	}()
 	return srv
 }
