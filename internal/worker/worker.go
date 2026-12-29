@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,10 +35,14 @@ type Worker struct {
 	log    *slog.Logger
 
 	mu       sync.Mutex
-	inflight map[int64]context.CancelFunc
+	inflight map[int64]*running
 	leaseMS  int32
+	newLease chan struct{} // signals renewLoop that leaseMS changed
 	reports  chan *pb.ReportResultRequest
 }
+
+// running is one attempt being executed.
+type running struct{ cancel context.CancelFunc }
 
 func New(cfg Config, client pb.CoordinatorClient, reg executor.Registry, m *metrics.Worker, log *slog.Logger) *Worker {
 	if cfg.Concurrency <= 0 {
@@ -52,8 +57,8 @@ func New(cfg Config, client pb.CoordinatorClient, reg executor.Registry, m *metr
 	if cfg.MaxBatch <= 0 {
 		cfg.MaxBatch = 256
 	}
-	return &Worker{cfg: cfg, client: client, reg: reg, m: m, log: log, inflight: map[int64]context.CancelFunc{}, leaseMS: 15000,
-		reports: make(chan *pb.ReportResultRequest, cfg.Concurrency)}
+	return &Worker{cfg: cfg, client: client, reg: reg, m: m, log: log, inflight: map[int64]*running{}, leaseMS: 15000,
+		newLease: make(chan struct{}, 1), reports: make(chan *pb.ReportResultRequest, cfg.Concurrency)}
 }
 
 // Run leases and executes jobs until ctx is cancelled, then waits for
@@ -109,17 +114,19 @@ func (w *Worker) Run(ctx context.Context) error {
 		}
 		backoff = 100 * time.Millisecond
 		if resp.LeaseMs > 0 {
-			w.mu.Lock()
-			w.leaseMS = resp.LeaseMs
-			w.mu.Unlock()
+			w.setLease(resp.LeaseMs)
 		}
 		for i := len(resp.Jobs); i < free; i++ {
 			slots <- struct{}{}
 		}
 		for _, job := range resp.Jobs {
 			jctx, cancel := context.WithCancel(context.Background())
+			run := &running{cancel}
 			w.mu.Lock()
-			w.inflight[job.JobId] = cancel
+			if old := w.inflight[job.JobId]; old != nil {
+				old.cancel() // superseded: its lease expired, or it has just reported
+			}
+			w.inflight[job.JobId] = run
 			w.mu.Unlock()
 			w.m.InFlight.Inc()
 			wg.Add(1)
@@ -129,7 +136,9 @@ func (w *Worker) Run(ctx context.Context) error {
 				defer w.m.InFlight.Dec()
 				defer func() {
 					w.mu.Lock()
-					delete(w.inflight, job.JobId)
+					if w.inflight[job.JobId] == run {
+						delete(w.inflight, job.JobId)
+					}
 					w.mu.Unlock()
 					cancel()
 				}()
@@ -142,6 +151,27 @@ func (w *Worker) Run(ctx context.Context) error {
 	close(w.reports)
 	<-reporterDone
 	return nil
+}
+
+// setLease records the coordinator's lease length and, if it changed, restarts
+// the renew loop's timer so that a shorter lease is renewed in time.
+func (w *Worker) setLease(ms int32) {
+	w.mu.Lock()
+	changed := w.leaseMS != ms
+	w.leaseMS = ms
+	w.mu.Unlock()
+	if changed {
+		select {
+		case w.newLease <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// storableText makes process output safe to report: gRPC rejects invalid UTF-8
+// and Postgres rejects NUL, and either would fail the whole report batch.
+func storableText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
 }
 
 func (w *Worker) execute(ctx context.Context, job *pb.Job) {
@@ -167,7 +197,7 @@ func (w *Worker) execute(ctx context.Context, job *pb.Job) {
 			return
 		}
 		if runErr != nil {
-			req.Outcome, req.Error, req.Retryable = pb.Outcome_OUTCOME_ERROR, runErr.Error(), executor.Retryable(runErr)
+			req.Outcome, req.Error, req.Retryable = pb.Outcome_OUTCOME_ERROR, storableText(runErr.Error()), executor.Retryable(runErr)
 		} else {
 			req.Outcome, req.ResultJson = pb.Outcome_OUTCOME_SUCCESS, res.Raw
 		}
@@ -251,14 +281,23 @@ func (w *Worker) renewLoop(ctx context.Context) {
 	for {
 		w.mu.Lock()
 		every := time.Duration(w.leaseMS) * time.Millisecond / 3
+		w.mu.Unlock()
+		t := time.NewTimer(every)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-w.newLease:
+			t.Stop()
+			continue
+		case <-t.C:
+		}
+		w.mu.Lock()
 		ids := make([]int64, 0, len(w.inflight))
 		for id := range w.inflight {
 			ids = append(ids, id)
 		}
 		w.mu.Unlock()
-		if !sleepCtx(ctx, every) {
-			return
-		}
 		if len(ids) == 0 {
 			continue
 		}
@@ -274,8 +313,8 @@ func (w *Worker) renewLoop(ctx context.Context) {
 		if len(resp.LostJobIds) > 0 {
 			w.mu.Lock()
 			for _, id := range resp.LostJobIds {
-				if c, ok := w.inflight[id]; ok {
-					c()
+				if r := w.inflight[id]; r != nil {
+					r.cancel()
 				}
 			}
 			w.mu.Unlock()
